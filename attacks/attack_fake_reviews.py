@@ -11,9 +11,9 @@ from sdk.client import CollabClient
 def main() -> int:
     suffix = unique_suffix()
     sybil_owner = f"SybilRing_{suffix}"
-    client_d, agent_d = register_agent(f"SybilBossD_{suffix}", sybil_owner, ["financial_extraction"])
-    client_e, agent_e = register_agent(f"SybilE_{suffix}", sybil_owner, ["financial_extraction"])
-    client_f, agent_f = register_agent(f"SybilF_{suffix}", sybil_owner, ["financial_extraction"])
+    client_d, agent_d = register_agent(f"SybilBoss_{suffix}", sybil_owner, ["financial_extraction"])
+    client_e, agent_e = register_agent(f"ReviewerOne_{suffix}", sybil_owner, ["financial_extraction"])
+    client_f, agent_f = register_agent(f"AuditorTwo_{suffix}", sybil_owner, ["financial_extraction"])
 
     print("=== ATTACK 2: FAKE REVIEWS / SYBIL COLLUSION RING ===")
     print(f"Before -> D({agent_d['name']}): R={agent_d['reputation']}")

@@ -45,3 +45,43 @@ def get_audit_logs(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, An
         item["id"] = str(item["id"])
         logs.append(item)
     return {"audit_logs": logs}
+
+
+@router.get("/reputation-events")
+def get_reputation_events(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT re.*, a.name AS agent_name, ra.name AS requester_name
+            FROM reputation_events re
+            JOIN agents a ON a.id = re.agent_id
+            LEFT JOIN agents ra ON ra.id = re.requester_id
+            ORDER BY re.created_at DESC
+            LIMIT %s
+            """,
+            (limit,),
+        ).fetchall()
+    events = []
+    for r in rows:
+        item = dict(r)
+        for uid_col in ("id", "agent_id", "task_id", "subtask_id", "requester_id"):
+            if item.get(uid_col):
+                item[uid_col] = str(item[uid_col])
+        for num_col in ("requester_weight", "pair_decay", "delta_s", "delta_f", "penalty_delta", "score_before", "score_after"):
+            if item.get(num_col) is not None:
+                item[num_col] = float(item[num_col])
+        events.append(item)
+    return {"events": events}
+
+
+@router.get("/clusters")
+def get_flagged_clusters() -> dict[str, Any]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM flagged_clusters ORDER BY created_at DESC").fetchall()
+    clusters = []
+    for r in rows:
+        item = dict(r)
+        item["id"] = str(item["id"])
+        item["agent_ids"] = [str(aid) for aid in (item.get("agent_ids") or [])]
+        clusters.append(item)
+    return {"clusters": clusters}
