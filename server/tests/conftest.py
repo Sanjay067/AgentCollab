@@ -43,19 +43,15 @@ def reset_db() -> None:
         with conn.transaction():
             conn.execute(
                 """
-                TRUNCATE TABLE
-                  disputes,
-                  flagged_clusters,
-                  reputation_events,
-                  discovery_logs,
-                  subtasks,
-                  tasks,
-                  used_nonces,
-                  agent_capabilities,
-                  agents,
-                  registration_tokens,
-                  audit_logs
-                RESTART IDENTITY CASCADE
+                DELETE FROM disputes;
+                DELETE FROM flagged_clusters;
+                DELETE FROM reputation_events;
+                DELETE FROM discovery_logs;
+                DELETE FROM tasks;
+                DELETE FROM used_nonces;
+                DELETE FROM agents;
+                DELETE FROM registration_tokens;
+                DELETE FROM audit_logs;
                 """
             )
 

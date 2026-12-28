@@ -72,7 +72,7 @@ def main() -> None:
             agent.poll_once()
         except Exception as exc:
             print(f"[{agent.name}] Loop notice: {exc}")
-        time.sleep(0.5)
+        time.sleep(1.5)
 
 
 if __name__ == "__main__":

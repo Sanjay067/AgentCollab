@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 from fastapi import APIRouter, Depends
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from app.db.pool import get_conn
@@ -28,7 +29,8 @@ class HeartbeatBody(BaseModel):
 
 @router.post("/register", status_code=201)
 async def register_agent_route(body: RegisterAgentBody) -> dict[str, Any]:
-    agent = register_agent(
+    agent = await run_in_threadpool(
+        register_agent,
         token=body.token,
         name=body.name,
         owner_id=body.owner_id,
@@ -94,12 +96,7 @@ def ping_agent(agent: dict[str, Any] = Depends(verify_agent_auth)) -> dict[str, 
     }
 
 
-@router.post("/heartbeat")
-async def heartbeat_agent(
-    body: HeartbeatBody,
-    agent: dict[str, Any] = Depends(verify_agent_auth),
-) -> dict[str, Any]:
-    active_tasks = max(0, int(body.active_tasks if body.active_tasks is not None else agent["active_tasks"]))
+def _update_heartbeat(agent_id: Any, active_tasks: int) -> dict[str, Any]:
     with get_conn() as conn:
         with conn.transaction():
             row = conn.execute(
@@ -109,9 +106,45 @@ async def heartbeat_agent(
                 WHERE id = %s
                 RETURNING id, name, active_tasks, max_concurrent_tasks, last_heartbeat_at
                 """,
-                (active_tasks, agent["id"]),
+                (active_tasks, agent_id),
             ).fetchone()
     hb = dict(row)
     hb["id"] = str(hb["id"])
+    return hb
+
+
+@router.post("/heartbeat")
+async def heartbeat_agent(
+    body: HeartbeatBody,
+    agent: dict[str, Any] = Depends(verify_agent_auth),
+) -> dict[str, Any]:
+    active_tasks = max(0, int(body.active_tasks if body.active_tasks is not None else agent["active_tasks"]))
+    hb = await run_in_threadpool(_update_heartbeat, agent["id"], active_tasks)
     await manager.broadcast("agent_heartbeat", hb)
     return {"heartbeat": hb}
+
+
+@router.get("/{agent_id}/reputation")
+def get_agent_reputation(agent_id: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT re.*, ra.name AS requester_name
+            FROM reputation_events re
+            LEFT JOIN agents ra ON ra.id = re.requester_id
+            WHERE re.agent_id = %s
+            ORDER BY re.created_at DESC
+            """,
+            (agent_id,),
+        ).fetchall()
+    events = []
+    for r in rows:
+        item = dict(r)
+        for uid_col in ("id", "agent_id", "task_id", "subtask_id", "requester_id"):
+            if item.get(uid_col):
+                item[uid_col] = str(item[uid_col])
+        for num_col in ("requester_weight", "pair_decay", "delta_s", "delta_f", "penalty_delta", "score_before", "score_after"):
+            if item.get(num_col) is not None:
+                item[num_col] = float(item[num_col])
+        events.append(item)
+    return {"events": events}

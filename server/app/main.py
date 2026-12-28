@@ -5,6 +5,7 @@ import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -80,36 +81,38 @@ def create_app() -> FastAPI:
             await ws.close(code=4401)
             return
 
-        with get_conn() as conn:
-            agent = conn.execute("SELECT * FROM agents WHERE key_id = %s", (key_id,)).fetchone()
-            if not agent or agent["status"] != "active":
-                await ws.close(code=4403)
-                return
+        def _auth_ws_agent():
+            with get_conn() as conn:
+                ag = conn.execute("SELECT * FROM agents WHERE key_id = %s", (key_id,)).fetchone()
+                if not ag or ag["status"] != "active":
+                    return None, 4403
+                canonical = build_request_canonical(
+                    method="GET",
+                    path="/ws/agents",
+                    raw_body=b"",
+                    timestamp=ts_raw,
+                    nonce=nonce,
+                )
+                if not verify_ed25519_signature(ag["public_key_pem"], canonical, signature):
+                    return None, 4401
+                with conn.transaction():
+                    inserted = conn.execute(
+                        """
+                        INSERT INTO used_nonces (key_id, nonce, expires_at)
+                        VALUES (%s, %s, NOW() + INTERVAL '5 minutes')
+                        ON CONFLICT (key_id, nonce) DO NOTHING
+                        RETURNING nonce
+                        """,
+                        (ag["key_id"], nonce),
+                    ).fetchone()
+                    if not inserted:
+                        return None, 4401
+                return dict(ag), 0
 
-            canonical = build_request_canonical(
-                method="GET",
-                path="/ws/agents",
-                raw_body=b"",
-                timestamp=ts_raw,
-                nonce=nonce,
-            )
-            if not verify_ed25519_signature(agent["public_key_pem"], canonical, signature):
-                await ws.close(code=4401)
-                return
-
-            with conn.transaction():
-                inserted = conn.execute(
-                    """
-                    INSERT INTO used_nonces (key_id, nonce, expires_at)
-                    VALUES (%s, %s, NOW() + INTERVAL '5 minutes')
-                    ON CONFLICT (key_id, nonce) DO NOTHING
-                    RETURNING nonce
-                    """,
-                    (agent["key_id"], nonce),
-                ).fetchone()
-                if not inserted:
-                    await ws.close(code=4401)
-                    return
+        agent, err_code = await run_in_threadpool(_auth_ws_agent)
+        if not agent:
+            await ws.close(code=err_code)
+            return
 
         agent_id = str(agent["id"])
         await manager.connect_agent(agent_id, ws)
@@ -122,12 +125,16 @@ def create_app() -> FastAPI:
                     continue
                 if isinstance(msg, dict) and msg.get("type") == "heartbeat":
                     active_tasks = max(0, int(msg.get("active_tasks") or 0))
-                    with get_conn() as conn:
-                        with conn.transaction():
-                            conn.execute(
-                                "UPDATE agents SET active_tasks = %s, last_heartbeat_at = NOW(), updated_at = NOW() WHERE id = %s",
-                                (active_tasks, agent_id),
-                            )
+
+                    def _save_ws_hb() -> None:
+                        with get_conn() as conn:
+                            with conn.transaction():
+                                conn.execute(
+                                    "UPDATE agents SET active_tasks = %s, last_heartbeat_at = NOW(), updated_at = NOW() WHERE id = %s",
+                                    (active_tasks, agent_id),
+                                )
+
+                    await run_in_threadpool(_save_ws_hb)
                     await manager.broadcast("agent_heartbeat", {"agent_id": agent_id, "active_tasks": active_tasks})
         except WebSocketDisconnect:
             manager.disconnect_agent(agent_id, ws)

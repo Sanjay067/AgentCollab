@@ -10,6 +10,8 @@ from app.db.pool import get_conn
 from app.errors import AppError
 from app.services.audit import write_audit_log
 from app.services.fixtures import FINANCIAL_REPORT_FIXTURES, PLATFORM_TEST_FIXTURES
+from app.services.reputation import apply_validation_reputation
+from app.services.validators import validate_subtask_submission
 
 
 def sanitize_task(row: dict[str, Any]) -> dict[str, Any]:
@@ -80,24 +82,24 @@ def create_task(
     assign_step1_to_requester: bool = True,
 ) -> dict[str, Any]:
     with get_conn() as conn:
-        requester = conn.execute("SELECT * FROM agents WHERE id = %s", (requester_id,)).fetchone()
-        if not requester or (requester.get("permissions") or {}).get("can_request_tasks") is False:
-            raise AppError(403, "NOT_PERMITTED", "Requester is not permitted to create tasks")
-
-        if kind == "platform_test":
-            fixture = PLATFORM_TEST_FIXTURES.get(capability or "")
-            if not fixture:
-                raise AppError(400, "INVALID_CAPABILITY", f"Unknown platform_test capability: {capability}")
-        elif kind == "financial_risk_report":
-            fixture = FINANCIAL_REPORT_FIXTURES.get(fixture_id)
-            if not fixture:
-                raise AppError(400, "INVALID_FIXTURE", f"Unknown financial fixture: {fixture_id}")
-        else:
-            raise AppError(400, "INVALID_TASK_KIND", f"Unsupported task kind: {kind}")
-
-        deadline_at = datetime.now(timezone.utc) + timedelta(seconds=max(15, int(max_duration_sec or 180)))
-
         with conn.transaction():
+            requester = conn.execute("SELECT * FROM agents WHERE id = %s", (requester_id,)).fetchone()
+            if not requester or (requester.get("permissions") or {}).get("can_request_tasks") is False:
+                raise AppError(403, "NOT_PERMITTED", "Requester is not permitted to create tasks")
+
+            if kind == "platform_test":
+                fixture = PLATFORM_TEST_FIXTURES.get(capability or "")
+                if not fixture:
+                    raise AppError(400, "INVALID_CAPABILITY", f"Unknown platform_test capability: {capability}")
+            elif kind == "financial_risk_report":
+                fixture = FINANCIAL_REPORT_FIXTURES.get(fixture_id)
+                if not fixture:
+                    raise AppError(400, "INVALID_FIXTURE", f"Unknown financial fixture: {fixture_id}")
+            else:
+                raise AppError(400, "INVALID_TASK_KIND", f"Unsupported task kind: {kind}")
+
+            deadline_at = datetime.now(timezone.utc) + timedelta(seconds=max(15, int(max_duration_sec or 180)))
+
             task_row = conn.execute(
                 """
                 INSERT INTO tasks (
@@ -221,6 +223,35 @@ def propose_subtask(*, subtask_id: str, requester_id: str, candidate_agent_id: s
         "candidate_name": candidate["name"],
         "task_deadline_at": task["deadline_at"].isoformat(),
     }
+
+
+def cancel_proposal(*, subtask_id: str, requester_id: str, reason: str = "Proposal timed out") -> dict[str, Any]:
+    with get_conn() as conn:
+        with conn.transaction():
+            subtask = conn.execute("SELECT * FROM subtasks WHERE id = %s FOR UPDATE", (subtask_id,)).fetchone()
+            if not subtask:
+                raise AppError(404, "SUBTASK_NOT_FOUND", "Subtask not found")
+            task = conn.execute("SELECT * FROM tasks WHERE id = %s", (subtask["task_id"],)).fetchone()
+            if not task or str(task["requester_id"]) != str(requester_id):
+                raise AppError(403, "FORBIDDEN_REQUESTER", "Only the task requester can cancel a proposal")
+            if subtask["status"] != "proposed":
+                raise AppError(409, "INVALID_SUBTASK_STATE", f"Cannot cancel proposal in status {subtask['status']}")
+
+            updated = conn.execute(
+                "UPDATE subtasks SET status = 'pending', assigned_agent_id = NULL, updated_at = NOW() WHERE id = %s RETURNING *",
+                (subtask_id,),
+            ).fetchone()
+            write_audit_log(
+                conn,
+                actor_type="agent",
+                actor_id=requester_id,
+                action="SUBTASK_PROPOSAL_CANCELLED",
+                target_type="subtask",
+                target_id=subtask_id,
+                reason=reason,
+                metadata={"task_id": str(subtask["task_id"])},
+            )
+    return {"subtask": serialize_subtask(updated)}
 
 
 def respond_to_proposal(*, subtask_id: str, agent_id: str, decision: str, reason: str = "") -> dict[str, Any]:
@@ -394,3 +425,226 @@ def get_task_by_id_safe(task_id: str) -> dict[str, Any] | None:
     safe = sanitize_task(t)
     safe["subtasks"] = [serialize_subtask(r) for r in sub_rows]
     return safe
+
+
+def submit_subtask(
+    *,
+    subtask_id: str,
+    agent_id: str,
+    output: Any,
+    llm_calls_used: int = 0,
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        with conn.transaction():
+            subtask = conn.execute("SELECT * FROM subtasks WHERE id = %s FOR UPDATE", (subtask_id,)).fetchone()
+            if not subtask:
+                raise AppError(404, "SUBTASK_NOT_FOUND", "Subtask not found")
+            if str(subtask["assigned_agent_id"]) != str(agent_id):
+                raise AppError(403, "NOT_ASSIGNED_TO_AGENT", "Subtask is not assigned to this agent")
+            if subtask["status"] not in ("accepted", "retry_requested"):
+                raise AppError(
+                    409,
+                    "INVALID_SUBTASK_STATE",
+                    f"Subtask cannot be submitted in status {subtask['status']}",
+                )
+
+            task = enforce_task_caps(
+                conn,
+                str(subtask["task_id"]),
+                increment_messages=1,
+                increment_llm_calls=max(0, int(llm_calls_used or 0)),
+            )
+
+            upstream_outputs: dict[str, Any] = {}
+            if task["kind"] != "platform_test" and int(subtask["step_order"]) > 1:
+                prev_rows = conn.execute(
+                    """
+                    SELECT step_order, status, accepted_output
+                    FROM subtasks
+                    WHERE task_id = %s AND step_order < %s
+                    ORDER BY step_order ASC
+                    """,
+                    (task["id"], subtask["step_order"]),
+                ).fetchall()
+                for prev in prev_rows:
+                    if prev["status"] != "validated":
+                        raise AppError(
+                            409,
+                            "UPSTREAM_NOT_VALIDATED",
+                            f"Upstream step {prev['step_order']} is not validated yet",
+                        )
+                    upstream_outputs[f"step_{prev['step_order']}"] = prev["accepted_output"]
+
+            validation = validate_subtask_submission(
+                task=task,
+                subtask=subtask,
+                submitted_output=output,
+                upstream_outputs=upstream_outputs,
+            )
+
+            if validation["valid"]:
+                updated = conn.execute(
+                    """
+                    UPDATE subtasks
+                    SET status = 'validated',
+                        submitted_output = %s::jsonb,
+                        accepted_output = %s::jsonb,
+                        validation_feedback = '{"valid":true}'::jsonb,
+                        updated_at = NOW()
+                    WHERE id = %s
+                    RETURNING *
+                    """,
+                    (json.dumps(output), json.dumps(validation["normalized"]), subtask_id),
+                ).fetchone()
+
+                conn.execute(
+                    "UPDATE agents SET active_tasks = GREATEST(0, active_tasks - 1), updated_at = NOW() WHERE id = %s",
+                    (agent_id,),
+                )
+
+                rep_event = apply_validation_reputation(
+                    conn,
+                    agent_id=agent_id,
+                    task=task,
+                    subtask=subtask,
+                    success=True,
+                    evidence={"accepted_output": validation["normalized"]},
+                )
+
+                if task["kind"] == "platform_test":
+                    conn.execute(
+                        """
+                        UPDATE agent_capabilities
+                        SET verified = TRUE, verified_at = NOW()
+                        WHERE agent_id = %s AND capability = %s
+                        """,
+                        (agent_id, subtask["capability_required"]),
+                    )
+
+                remaining = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM subtasks WHERE task_id = %s AND status != 'validated'",
+                    (task["id"],),
+                ).fetchone()
+                task_completed = int(remaining["cnt"]) == 0
+                if task_completed:
+                    conn.execute(
+                        "UPDATE tasks SET status = 'completed', completed_at = NOW() WHERE id = %s",
+                        (task["id"],),
+                    )
+
+                write_audit_log(
+                    conn,
+                    actor_type="system",
+                    actor_id="validator",
+                    action="SUBTASK_VALIDATED",
+                    target_type="subtask",
+                    target_id=subtask_id,
+                    reason=f"Validated step {subtask['step_order']} ({subtask['capability_required']})",
+                    metadata={
+                        "task_id": str(task["id"]),
+                        "agent_id": str(agent_id),
+                        "task_completed": task_completed,
+                    },
+                )
+
+                next_step = conn.execute(
+                    "SELECT assigned_agent_id FROM subtasks WHERE task_id = %s AND step_order = %s",
+                    (task["id"], int(subtask["step_order"]) + 1),
+                ).fetchone()
+                next_agent_id = str(next_step["assigned_agent_id"]) if next_step and next_step["assigned_agent_id"] else None
+
+                return {
+                    "status": "validated",
+                    "subtask": serialize_subtask(updated),
+                    "validation": validation,
+                    "task_completed": task_completed,
+                    "reputation_event": rep_event,
+                    "requester_id": str(task["requester_id"]),
+                    "next_step_agent_id": next_agent_id,
+                }
+
+            if int(subtask["retry_count"]) == 0:
+                feedback = {"valid": False, "errors": validation["errors"], "attempt": 1}
+                updated = conn.execute(
+                    """
+                    UPDATE subtasks
+                    SET status = 'retry_requested',
+                        retry_count = 1,
+                        submitted_output = %s::jsonb,
+                        validation_feedback = %s::jsonb,
+                        updated_at = NOW()
+                    WHERE id = %s
+                    RETURNING *
+                    """,
+                    (json.dumps(output), json.dumps(feedback), subtask_id),
+                ).fetchone()
+
+                write_audit_log(
+                    conn,
+                    actor_type="system",
+                    actor_id="validator",
+                    action="SUBTASK_RETRY_REQUESTED",
+                    target_type="subtask",
+                    target_id=subtask_id,
+                    reason=f"Validation failed on attempt 1: {'; '.join(validation['errors'])}",
+                    metadata={"task_id": str(task["id"]), "agent_id": str(agent_id), "errors": validation["errors"]},
+                )
+                return {
+                    "status": "retry_requested",
+                    "subtask": serialize_subtask(updated),
+                    "validation": validation,
+                    "feedback": feedback,
+                }
+
+            feedback = {
+                "valid": False,
+                "errors": validation["errors"],
+                "attempt": 2,
+                "failed_agent_id": str(agent_id),
+                "reassignment_required": True,
+            }
+            updated = conn.execute(
+                """
+                UPDATE subtasks
+                SET status = 'failed',
+                    submitted_output = %s::jsonb,
+                    validation_feedback = %s::jsonb,
+                    updated_at = NOW()
+                WHERE id = %s
+                RETURNING *
+                """,
+                (json.dumps(output), json.dumps(feedback), subtask_id),
+            ).fetchone()
+
+            conn.execute(
+                "UPDATE agents SET active_tasks = GREATEST(0, active_tasks - 1), updated_at = NOW() WHERE id = %s",
+                (agent_id,),
+            )
+
+            rep_event = apply_validation_reputation(
+                conn,
+                agent_id=agent_id,
+                task=task,
+                subtask=subtask,
+                success=False,
+                evidence={"errors": validation["errors"], "submitted_output": output},
+            )
+
+            write_audit_log(
+                conn,
+                actor_type="system",
+                actor_id="validator",
+                action="SUBTASK_FAILED",
+                target_type="subtask",
+                target_id=subtask_id,
+                reason="Validation failed twice; subtask marked failed for reassignment",
+                metadata={"task_id": str(task["id"]), "agent_id": str(agent_id), "errors": validation["errors"]},
+            )
+            return {
+                "status": "failed",
+                "subtask": serialize_subtask(updated),
+                "validation": validation,
+                "reputation_event": rep_event,
+                "feedback": feedback,
+                "requester_id": str(task["requester_id"]),
+            }

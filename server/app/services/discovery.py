@@ -83,51 +83,51 @@ def discover_candidates(
     excluded_set = {str(requester_id)} | {str(x) for x in (exclude_agent_ids or []) if x}
 
     with get_conn() as conn:
-        agents = conn.execute("SELECT * FROM agents ORDER BY created_at ASC").fetchall()
-        cap_rows = conn.execute("SELECT * FROM agent_capabilities").fetchall()
-
-        caps_by_agent: dict[str, dict[str, dict[str, Any]]] = {}
-        for row in cap_rows:
-            caps_by_agent.setdefault(str(row["agent_id"]), {})[row["capability"]] = dict(row)
-
-        ranked: list[dict[str, Any]] = []
-        excluded: list[dict[str, Any]] = []
-
-        for agent in agents:
-            aid = str(agent["id"])
-            if aid in excluded_set:
-                excluded.append(
-                    {
-                        "agent_id": aid,
-                        "name": agent["name"],
-                        "owner_id": agent["owner_id"],
-                        "reason": "REQUESTER_SELF" if aid == str(requester_id) else "EXPLICITLY_EXCLUDED",
-                    }
-                )
-                continue
-
-            entry, excl_reason = score_candidate(
-                agent=dict(agent),
-                agent_caps=caps_by_agent.get(aid, {}),
-                required_capabilities=req_caps,
-            )
-            if excl_reason:
-                excluded.append(
-                    {
-                        "agent_id": aid,
-                        "name": agent["name"],
-                        "owner_id": agent["owner_id"],
-                        "reason": excl_reason,
-                    }
-                )
-            elif entry:
-                ranked.append(entry)
-
-        ranked.sort(key=lambda item: (item["score"], item["reputation"]), reverse=True)
-        selected_id = ranked[0]["agent_id"] if ranked else None
-        log_payload = {"ranked": ranked, "excluded": excluded}
-
         with conn.transaction():
+            agents = conn.execute("SELECT * FROM agents ORDER BY created_at ASC").fetchall()
+            cap_rows = conn.execute("SELECT * FROM agent_capabilities").fetchall()
+
+            caps_by_agent: dict[str, dict[str, dict[str, Any]]] = {}
+            for row in cap_rows:
+                caps_by_agent.setdefault(str(row["agent_id"]), {})[row["capability"]] = dict(row)
+
+            ranked: list[dict[str, Any]] = []
+            excluded: list[dict[str, Any]] = []
+
+            for agent in agents:
+                aid = str(agent["id"])
+                if aid in excluded_set:
+                    excluded.append(
+                        {
+                            "agent_id": aid,
+                            "name": agent["name"],
+                            "owner_id": agent["owner_id"],
+                            "reason": "REQUESTER_SELF" if aid == str(requester_id) else "EXPLICITLY_EXCLUDED",
+                        }
+                    )
+                    continue
+
+                entry, excl_reason = score_candidate(
+                    agent=dict(agent),
+                    agent_caps=caps_by_agent.get(aid, {}),
+                    required_capabilities=req_caps,
+                )
+                if excl_reason:
+                    excluded.append(
+                        {
+                            "agent_id": aid,
+                            "name": agent["name"],
+                            "owner_id": agent["owner_id"],
+                            "reason": excl_reason,
+                        }
+                    )
+                elif entry:
+                    ranked.append(entry)
+
+            ranked.sort(key=lambda item: (item["score"], item["reputation"]), reverse=True)
+            selected_id = ranked[0]["agent_id"] if ranked else None
+            log_payload = {"ranked": ranked, "excluded": excluded}
+
             log_row = conn.execute(
                 """
                 INSERT INTO discovery_logs

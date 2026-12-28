@@ -205,6 +205,15 @@ class CollabClient:
         res.raise_for_status()
         return res.json()["subtask"]
 
+    def cancel_proposal(self, subtask_id: str) -> dict[str, Any]:
+        res = self.signed_request(
+            "POST",
+            f"/api/tasks/subtasks/{subtask_id}/cancel-proposal",
+            {},
+        )
+        res.raise_for_status()
+        return res.json()["subtask"]
+
     def respond(self, subtask_id: str, decision: str, reason: str = "") -> dict[str, Any]:
         res = self.signed_request(
             "POST",

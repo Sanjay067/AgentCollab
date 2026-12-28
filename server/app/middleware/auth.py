@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from fastapi import Header, Request
+from fastapi.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.db.pool import get_conn
@@ -106,6 +107,31 @@ async def verify_agent_auth(request: Request) -> dict[str, Any]:
 
     raw_path = request.url.path + (f"?{request.url.query}" if request.url.query else "")
 
+    raw_body = await request.body()
+    return await run_in_threadpool(
+        _verify_agent_auth_sync,
+        method=request.method,
+        raw_path=raw_path,
+        raw_body=raw_body,
+        key_id=key_id,
+        ts_raw=ts_raw,
+        nonce=nonce,
+        signature=signature,
+        claimed_agent_id=claimed_agent_id,
+    )
+
+
+def _verify_agent_auth_sync(
+    *,
+    method: str,
+    raw_path: str,
+    raw_body: bytes,
+    key_id: str | None,
+    ts_raw: str,
+    nonce: str,
+    signature: str,
+    claimed_agent_id: str | None,
+) -> dict[str, Any]:
     try:
         ts_int = int(ts_raw)
     except ValueError as exc:
@@ -126,9 +152,8 @@ async def verify_agent_auth(request: Request) -> dict[str, Any]:
                 )
         raise AppError(401, "TIMESTAMP_EXPIRED", "Timestamp expired or invalid")
 
-    raw_body = await request.body()
     canonical = build_request_canonical(
-        method=request.method,
+        method=method,
         path=raw_path,
         raw_body=raw_body,
         timestamp=ts_raw,
@@ -151,7 +176,7 @@ async def verify_agent_auth(request: Request) -> dict[str, Any]:
             _penalize_impersonator(
                 forensic_signer,
                 claimed_agent_id,
-                {"method": request.method, "path": raw_path},
+                {"method": method, "path": raw_path},
             )
             raise AppError(403, "IMPERSONATION_DETECTED", "Impersonation detected; attacker penalized and suspended")
         raise AppError(401, "UNKNOWN_KEY", "Unknown signing key")
@@ -167,7 +192,7 @@ async def verify_agent_auth(request: Request) -> dict[str, Any]:
             _penalize_impersonator(
                 forensic_signer,
                 agent["id"],
-                {"claimed_name": agent["name"], "method": request.method, "path": raw_path},
+                {"claimed_name": agent["name"], "method": method, "path": raw_path},
             )
             raise AppError(403, "IMPERSONATION_DETECTED", "Impersonation detected; attacker penalized and suspended")
 
@@ -180,7 +205,7 @@ async def verify_agent_auth(request: Request) -> dict[str, Any]:
                     action="INVALID_SIGNATURE_REJECTED",
                     target_type="agent",
                     target_id=agent["id"],
-                    reason=f"Invalid signature on {request.method} {raw_path}",
+                    reason=f"Invalid signature on {method} {raw_path}",
                 )
         raise AppError(401, "INVALID_SIGNATURE", "Invalid Ed25519 signature")
 
@@ -198,7 +223,7 @@ async def verify_agent_auth(request: Request) -> dict[str, Any]:
         _penalize_impersonator(
             dict(agent),
             claim_to_check,
-            {"method": request.method, "path": raw_path},
+            {"method": method, "path": raw_path},
         )
         raise AppError(
             403,
@@ -227,7 +252,7 @@ async def verify_agent_auth(request: Request) -> dict[str, Any]:
                     target_id=raw_path,
                     reason=f'Reused nonce "{nonce}" rejected',
                 )
-            else:
+            elif now_sec % 20 == 0:
                 conn.execute("DELETE FROM used_nonces WHERE expires_at < NOW()")
 
     if not inserted:

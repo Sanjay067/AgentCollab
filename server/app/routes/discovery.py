@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 from fastapi import APIRouter, Depends, Query
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from app.db.pool import get_conn
@@ -24,7 +25,8 @@ async def discover(
     body: DiscoveryBody,
     agent: dict[str, Any] = Depends(verify_agent_auth),
 ) -> dict[str, Any]:
-    result = discover_candidates(
+    result = await run_in_threadpool(
+        discover_candidates,
         requester_id=str(agent["id"]),
         required_capabilities=body.required_capabilities,
         task_id=body.task_id,

@@ -42,6 +42,7 @@ class CollabAgent:
         self.client = CollabClient(server_url)
         self.llm = GeminiLLM()
         self.active_tasks = 0
+        self._last_heartbeat_at = 0.0
         self._handlers: dict[str, Callable[..., Any]] = {}
         self._cap_specs: list[dict[str, str]] = []
 
@@ -117,6 +118,7 @@ class CollabAgent:
             self.client.propose(subtask_id, cand_id)
 
             deadline = time.time() + wait_timeout_sec
+            accepted_or_rejected = False
             while time.time() < deadline:
                 task = self.client.get_task(task_id)
                 sub = next(s for s in task["subtasks"] if s["id"] == subtask_id)
@@ -125,14 +127,22 @@ class CollabAgent:
                     return sub
                 if sub["status"] == "pending":
                     print(f"[{self.name}] {cand['name']} rejected proposal; failing over to next candidate")
+                    accepted_or_rejected = True
                     break
-                time.sleep(0.25)
+                time.sleep(0.5)
+
+            if not accepted_or_rejected:
+                print(f"[{self.name}] {cand['name']} timed out; withdrawing proposal and trying next candidate")
+                self.client.cancel_proposal(subtask_id)
 
         raise RuntimeError(f"All {len(ranked)} candidate(s) rejected or timed out for {subtask_id}")
 
     def poll_once(self) -> int:
         """Processes pending proposals and ready subtasks in the agent's inbox."""
-        self.client.heartbeat(self.active_tasks)
+        now = time.time()
+        if now - self._last_heartbeat_at >= 5.0:
+            self.client.heartbeat(self.active_tasks)
+            self._last_heartbeat_at = now
         items = self.client.inbox()
         processed = 0
 
