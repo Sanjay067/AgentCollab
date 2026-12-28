@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from typing import Any
 from fastapi import APIRouter, Depends, Query
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from app.db.pool import get_conn
-from app.middleware.auth import verify_operator
+from app.middleware.auth import verify_agent_auth, verify_operator
+from app.services.human_control import control_agent_status
 from app.services.identity import create_registration_token
+from app.ws.broadcaster import manager
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -16,6 +19,10 @@ class CreateTokenBody(BaseModel):
     allowed_capabilities: list[str] = []
     permissions: dict[str, Any] | None = None
     expires_in_minutes: int = 60
+
+
+class AgentControlBody(BaseModel):
+    reason: str = ""
 
 
 @router.post("/registration-tokens", status_code=201)
@@ -30,6 +37,64 @@ def issue_registration_token(
         expires_in_minutes=body.expires_in_minutes,
         created_by=operator_id,
     )
+
+
+async def _handle_control(agent_id: str, action: str, reason: str, operator_id: str) -> dict[str, Any]:
+    result = await run_in_threadpool(
+        control_agent_status,
+        agent_id=agent_id,
+        action=action,
+        reason=reason,
+        operator_id=operator_id,
+    )
+    await manager.broadcast(
+        "agent_status_changed",
+        {
+            "agent_id": result["agent_id"],
+            "agent_name": result["name"],
+            "status": result["status"],
+            "reason": result["reason"],
+            "interrupted_subtasks": result["interrupted_subtasks"],
+        },
+    )
+    await manager.send_to_agent(
+        result["agent_id"],
+        "agent_status_changed",
+        {"status": result["status"], "reason": result["reason"]},
+    )
+    for sub in result["interrupted_subtasks"]:
+        await manager.broadcast("subtask_interrupted", {"subtask": sub, "reason": result["reason"]})
+        req_id = result["requester_ids"].get(sub["id"])
+        if req_id:
+            await manager.send_to_agent(req_id, "subtask_interrupted", {"subtask": sub, "reason": result["reason"]})
+    return {k: v for k, v in result.items() if k != "requester_ids"}
+
+
+@router.post("/agents/{agent_id}/pause")
+async def pause_agent_route(
+    agent_id: str,
+    body: AgentControlBody,
+    operator_id: str = Depends(verify_operator),
+) -> dict[str, Any]:
+    return await _handle_control(agent_id, "pause", body.reason, operator_id)
+
+
+@router.post("/agents/{agent_id}/resume")
+async def resume_agent_route(
+    agent_id: str,
+    body: AgentControlBody,
+    operator_id: str = Depends(verify_operator),
+) -> dict[str, Any]:
+    return await _handle_control(agent_id, "resume", body.reason, operator_id)
+
+
+@router.post("/agents/{agent_id}/terminate")
+async def terminate_agent_route(
+    agent_id: str,
+    body: AgentControlBody,
+    operator_id: str = Depends(verify_operator),
+) -> dict[str, Any]:
+    return await _handle_control(agent_id, "terminate", body.reason, operator_id)
 
 
 @router.get("/audit-logs")
