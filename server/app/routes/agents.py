@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from app.db.pool import get_conn
 from app.middleware.auth import verify_agent_auth
 from app.services.identity import register_agent, serialize_agent_row
+from app.ws.broadcaster import manager
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
 
@@ -21,8 +22,12 @@ class RegisterAgentBody(BaseModel):
     max_concurrent_tasks: int = 2
 
 
+class HeartbeatBody(BaseModel):
+    active_tasks: int | None = None
+
+
 @router.post("/register", status_code=201)
-def register_agent_route(body: RegisterAgentBody) -> dict[str, Any]:
+async def register_agent_route(body: RegisterAgentBody) -> dict[str, Any]:
     agent = register_agent(
         token=body.token,
         name=body.name,
@@ -31,6 +36,15 @@ def register_agent_route(body: RegisterAgentBody) -> dict[str, Any]:
         capabilities=body.capabilities,
         signature=body.signature,
         max_concurrent_tasks=body.max_concurrent_tasks,
+    )
+    await manager.broadcast(
+        "agent_registered",
+        {
+            "id": agent["id"],
+            "name": agent["name"],
+            "owner_id": agent["owner_id"],
+            "reputation": agent["reputation"],
+        },
     )
     return {"agent": agent}
 
@@ -78,3 +92,26 @@ def ping_agent(agent: dict[str, Any] = Depends(verify_agent_auth)) -> dict[str, 
         "authenticated_agent_name": agent["name"],
         "owner_id": agent["owner_id"],
     }
+
+
+@router.post("/heartbeat")
+async def heartbeat_agent(
+    body: HeartbeatBody,
+    agent: dict[str, Any] = Depends(verify_agent_auth),
+) -> dict[str, Any]:
+    active_tasks = max(0, int(body.active_tasks if body.active_tasks is not None else agent["active_tasks"]))
+    with get_conn() as conn:
+        with conn.transaction():
+            row = conn.execute(
+                """
+                UPDATE agents
+                SET active_tasks = %s, last_heartbeat_at = NOW(), updated_at = NOW()
+                WHERE id = %s
+                RETURNING id, name, active_tasks, max_concurrent_tasks, last_heartbeat_at
+                """,
+                (active_tasks, agent["id"]),
+            ).fetchone()
+    hb = dict(row)
+    hb["id"] = str(hb["id"])
+    await manager.broadcast("agent_heartbeat", hb)
+    return {"heartbeat": hb}
